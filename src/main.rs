@@ -1,15 +1,17 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use futures::stream::{self, SelectAll, StreamExt};
 use log::LevelFilter;
 use log::{error, info, warn};
-use clap::Parser;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::sleep;
 use tokio_stream::wrappers::{IntervalStream, TcpListenerStream};
 
 mod elapsed;
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+mod linux_sandbox;
 mod peer_addr;
 mod retain_unordered;
 
@@ -17,7 +19,7 @@ use crate::elapsed::Elapsed;
 use crate::peer_addr::PeerAddr;
 use crate::retain_unordered::RetainUnordered;
 
-#[cfg(all(unix, feature = "sandbox"))]
+#[cfg(all(unix, not(target_os = "linux"), feature = "sandbox"))]
 use rusty_sandbox::Sandbox;
 
 #[cfg(all(unix, feature = "drop_privs"))]
@@ -66,6 +68,10 @@ struct Config {
     /// Disable log level in logs (e.g. "info")
     #[arg(long)]
     disable_log_level: bool,
+    /// Linux sandbox (Landlock + seccomp), applied after the listeners are open
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    #[arg(long = "linux-sandbox", value_enum, default_value = "strict")]
+    linux_sandbox: linux_sandbox::Mode,
     #[cfg(all(unix, feature = "drop_privs"))]
     #[command(flatten)]
     #[cfg(all(unix, feature = "drop_privs"))]
@@ -126,6 +132,44 @@ async fn listen_socket(addr: SocketAddr) -> std::io::Result<TcpListenerStream> {
     sock.listen(1024).map(TcpListenerStream::new)
 }
 
+/// systemd socket activation (sd_listen_fds): if systemd passed us listening
+/// sockets, use them instead of binding, so tarssh never needs privilege to
+/// listen on port 22. Returns None when not socket-activated.
+#[cfg(unix)]
+fn activated_listeners() -> Option<Vec<TcpListenerStream>> {
+    use std::os::unix::io::FromRawFd;
+    let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
+    let n: i32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
+    std::env::remove_var("LISTEN_PID");
+    std::env::remove_var("LISTEN_FDS");
+    std::env::remove_var("LISTEN_FDNAMES");
+    if pid != std::process::id() || n < 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for fd in 3..3 + n {
+        // SAFETY: systemd hands us these descriptors (SD_LISTEN_FDS_START = 3)
+        // and nothing else in this process owns them.
+        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+        let addr = std_listener
+            .local_addr()
+            .unwrap_or_else(|e| errx(exitcode::OSERR, format!("activated fd {}: {}", fd, e)));
+        std_listener
+            .set_nonblocking(true)
+            .unwrap_or_else(|e| errx(exitcode::OSERR, format!("activated fd {}: {}", fd, e)));
+        let l = tokio::net::TcpListener::from_std(std_listener)
+            .unwrap_or_else(|e| errx(exitcode::OSERR, format!("activated fd {}: {}", fd, e)));
+        info!("listen, addr: {}, activated: true", addr);
+        out.push(TcpListenerStream::new(l));
+    }
+    Some(out)
+}
+
+#[cfg(not(unix))]
+fn activated_listeners() -> Option<Vec<TcpListenerStream>> {
+    None
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let opt = Config::parse();
@@ -159,23 +203,27 @@ async fn main() {
 
     let startup = Instant::now();
 
-    let mut listeners = stream::iter(opt.listen.iter())
-        .then(|addr| async move {
-            match listen_socket(*addr).await {
-                Ok(listener) => {
-                    info!("listen, addr: {}", addr);
-                    listener
+    let mut listeners = if let Some(l) = activated_listeners() {
+        l.into_iter().collect::<SelectAll<_>>()
+    } else {
+        stream::iter(opt.listen.iter())
+            .then(|addr| async move {
+                match listen_socket(*addr).await {
+                    Ok(listener) => {
+                        info!("listen, addr: {}", addr);
+                        listener
+                    }
+                    Err(err) => {
+                        errx(
+                            exitcode::OSERR,
+                            format!("listen, addr: {}, error: {}", addr, err),
+                        );
+                    }
                 }
-                Err(err) => {
-                    errx(
-                        exitcode::OSERR,
-                        format!("listen, addr: {}, error: {}", addr, err),
-                    );
-                }
-            }
-        })
-        .collect::<SelectAll<_>>()
-        .await;
+            })
+            .collect::<SelectAll<_>>()
+            .await
+    };
 
     #[cfg(all(unix, feature = "drop_privs"))]
     {
@@ -208,10 +256,16 @@ async fn main() {
         }
     }
 
-    #[cfg(all(unix, feature = "sandbox"))]
+    #[cfg(all(unix, not(target_os = "linux"), feature = "sandbox"))]
     {
         let sandboxed = Sandbox::new().sandbox_this_process().is_ok();
         info!("sandbox, enabled: {}", sandboxed);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    match linux_sandbox::apply(opt.linux_sandbox) {
+        Ok(summary) => info!("sandbox, {}", summary),
+        Err(e) => errx(exitcode::OSERR, format!("sandbox, error: {}", e)),
     }
 
     info!(
@@ -241,7 +295,7 @@ async fn main() {
         tokio::select! {
             Some(signal) = signals.next() => {
                 let action = match signal {
-                    "INFO" | "HUP" => "info",
+                    "INFO" | "HUP" | "USR1" => "info",
                     _ => "shutdown",
                 };
                 info!(
@@ -361,6 +415,7 @@ fn signal_stream() -> impl futures::Stream<Item = &'static str> + 'static {
             #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
             unix_signal_stream(SignalKind::info(), "INFO").boxed(),
             unix_signal_stream(SignalKind::hangup(), "HUP").boxed(),
+            unix_signal_stream(SignalKind::user_defined1(), "USR1").boxed(),
             unix_signal_stream(SignalKind::terminate(), "TERM").boxed(),
             unix_signal_stream(SignalKind::interrupt(), "INT").boxed(),
         ])
