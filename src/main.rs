@@ -1,13 +1,10 @@
-#![cfg_attr(feature = "nightly", feature(external_doc))]
-#![cfg_attr(feature = "nightly", doc(include = "../README.md"))]
-
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, SelectAll, StreamExt};
 use log::LevelFilter;
 use log::{error, info, warn};
-use structopt::StructOpt;
+use clap::Parser;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::sleep;
 use tokio_stream::wrappers::{IntervalStream, TcpListenerStream};
@@ -42,50 +39,50 @@ static BANNER: &[u8] = b"My name is Yon Yonson,\r\n\
     They say \"What's your name.\"\r\n\
     I say: ";
 
-#[derive(Debug, StructOpt)]
-#[structopt(name = "tarssh", about = "A SSH tarpit server")]
+#[derive(Debug, Parser)]
+#[command(name = "tarssh", about = "A SSH tarpit server", version)]
 struct Config {
     /// Listen address(es) to bind to
-    #[structopt(short = "l", long = "listen", default_value = "0.0.0.0:2222")]
+    #[arg(short = 'l', long = "listen", default_value = "0.0.0.0:2222")]
     listen: Vec<SocketAddr>,
     /// Best-effort connection limit
-    #[structopt(short = "c", long = "max-clients", default_value = "4096")]
+    #[arg(short = 'c', long = "max-clients", default_value = "4096")]
     max_clients: std::num::NonZeroU32,
     /// Seconds between responses
-    #[structopt(short = "d", long = "delay", default_value = "10")]
+    #[arg(short = 'd', long = "delay", default_value = "10")]
     delay: std::num::NonZeroU16,
     /// Socket write timeout
-    #[structopt(short = "t", long = "timeout", default_value = "30")]
+    #[arg(short = 't', long = "timeout", default_value = "30")]
     timeout: u16,
     /// Verbose level (repeat for more verbosity)
-    #[structopt(short = "v", long = "verbose", parse(from_occurrences))]
+    #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     verbose: u8,
     /// Disable timestamps in logs
-    #[structopt(long)]
+    #[arg(long)]
     disable_log_timestamps: bool,
     /// Disable module name in logs (e.g. "tarssh")
-    #[structopt(long)]
+    #[arg(long)]
     disable_log_ident: bool,
     /// Disable log level in logs (e.g. "info")
-    #[structopt(long)]
+    #[arg(long)]
     disable_log_level: bool,
     #[cfg(all(unix, feature = "drop_privs"))]
-    #[structopt(flatten)]
+    #[command(flatten)]
     #[cfg(all(unix, feature = "drop_privs"))]
     privdrop: PrivDropConfig,
 }
 
 #[cfg(all(unix, feature = "drop_privs"))]
-#[derive(Debug, StructOpt)]
+#[derive(Debug, clap::Args)]
 struct PrivDropConfig {
     /// Run as this user and their primary group
-    #[structopt(short = "u", long = "user", parse(from_os_str))]
+    #[arg(short = 'u', long = "user")]
     user: Option<OsString>,
     /// Run as this group
-    #[structopt(short = "g", long = "group", parse(from_os_str))]
+    #[arg(short = 'g', long = "group")]
     group: Option<OsString>,
     /// Chroot to this directory
-    #[structopt(long = "chroot", parse(from_os_str))]
+    #[arg(long = "chroot")]
     chroot: Option<PathBuf>,
 }
 
@@ -131,7 +128,7 @@ async fn listen_socket(addr: SocketAddr) -> std::io::Result<TcpListenerStream> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let opt = Config::from_args();
+    let opt = Config::parse();
 
     let max_clients = u32::from(opt.max_clients) as usize;
     let delay = Duration::from_secs(u16::from(opt.delay) as u64);
