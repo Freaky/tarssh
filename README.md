@@ -74,3 +74,31 @@ supported for Unix platforms lacking this.
 [rusty-sandbox]: https://github.com/myfreeweb/rusty-sandbox
 [privdrop]: https://crates.io/crates/privdrop
 [crate]: https://crates.io/crates/tarssh
+
+## Linux hardening (vanityhost fork)
+
+This fork adds native Linux sandboxing and systemd integration. Upstream
+behaviour, flags and defaults are unchanged; the BSD/macOS sandboxes are still
+used on those systems.
+
+* **Landlock** (kernel 5.13+, best effort): after start-up tarssh cannot open,
+  create, execute or truncate any file, cannot bind or connect TCP sockets,
+  and cannot signal or reach abstract sockets outside itself. The log line
+  `sandbox, … landlock: FullyEnforced` reports what the kernel applied.
+* **seccomp-bpf**: an allowlist of the syscalls tarssh needs once running
+  (accept, write, epoll, timers, memory, signals). Anything else kills the
+  process.
+* `--linux-sandbox strict|log|off`: `strict` (default) as above; `log` keeps
+  Landlock but only logs seccomp violations to the kernel log (for finding a
+  syscall a new libc or kernel needs); `off` disables both. A requested
+  sandbox that can't be applied is fatal rather than silently skipped.
+* **Socket activation**: when started by systemd with `LISTEN_FDS`, tarssh
+  uses the sockets it is given and ignores `--listen`, so it never needs root
+  to listen on port 22. See `extra/systemd/` for a socket unit and a
+  hardened service unit (`DynamicUser`, no capabilities, `ProtectSystem=strict`,
+  memory and task caps).
+* `SIGUSR1` logs a statistics line (Linux has no `SIGINFO`); `SIGHUP` still
+  works.
+
+Order at start-up: open (or receive) listeners, drop privileges if asked,
+apply the sandbox, then serve.

@@ -1,0 +1,23 @@
+# Socket activation: systemd opens port 22 and hands it to tarssh, so tarssh
+# itself never needs root or CAP_NET_BIND_SERVICE.
+# Install: tarssh.socket + tarssh.service in /etc/systemd/system, then
+#   systemctl enable --now tarssh.socket
+# Inside an Incus container behind a host port forward, a high port works too.
+[Unit]
+Description=tarssh SSH tarpit (listening socket)
+Documentation=https://github.com/Freaky/tarssh
+# sshd must not also be on this port.
+Conflicts=ssh.socket
+
+[Socket]
+ListenStream=22
+# Keep the queue short and the buffers tiny: tarpitted clients only ever
+# receive a few bytes.
+Backlog=1024
+ReceiveBuffer=1
+SendBuffer=32
+# One long-running tarssh owns the socket (not one process per connection).
+Accept=no
+
+[Install]
+WantedBy=sockets.target
