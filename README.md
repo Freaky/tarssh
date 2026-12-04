@@ -118,6 +118,9 @@ lines instead:
   in bytes including `\r\n`, used only with `--banner random`.
 * `--delay-ms <N>` (valid `100..=600000`, conflicts with `-d/--delay`):
   millisecond delay between responses (default `-d 10` = `10000ms`).
+* `--log-format <text|kv>` (default `text`): `kv` emits one endlessh-style
+  `key=value` line per event (`START`, `ACCEPT`, `CLOSE`, `STATS`) with no
+  spaces or `=` in values and IPv6 addresses printed without brackets.
 * The non-cryptographic PRNG (`SplitMix64`) is seeded once at start-up from OS
   randomness (`RandomState`) mixed with the clock and PID, before privilege
   drop and Landlock/seccomp are applied.

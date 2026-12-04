@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use futures::stream::{self, SelectAll, StreamExt};
 use log::LevelFilter;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{sleep, sleep_until, Instant as TokioInstant};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -63,6 +63,91 @@ impl std::fmt::Display for BannerMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum LogFormat {
+    /// Default human-readable tarssh log format
+    Text,
+    /// Endlessh-style key=value log lines
+    Kv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseReason {
+    Eof,
+    Timeout,
+    Error,
+    Shutdown,
+}
+
+impl std::fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseReason::Eof => f.write_str("eof"),
+            CloseReason::Timeout => f.write_str("timeout"),
+            CloseReason::Error => f.write_str("error"),
+            CloseReason::Shutdown => f.write_str("shutdown"),
+        }
+    }
+}
+
+fn close_reason_from_io_error(err: &std::io::Error) -> CloseReason {
+    match err.kind() {
+        std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::UnexpectedEof
+        | std::io::ErrorKind::NotConnected => CloseReason::Eof,
+        _ => CloseReason::Error,
+    }
+}
+
+fn format_kv_start(
+    servers: usize,
+    max_clients: usize,
+    delay_ms: u64,
+    timeout_s: u64,
+    banner: BannerMode,
+    max_line_length: u8,
+) -> String {
+    format!(
+        "START servers={} max_clients={} delay_ms={} timeout={} banner={} max_line_length={}",
+        servers, max_clients, delay_ms, timeout_s, banner, max_line_length
+    )
+}
+
+fn format_kv_accept(peer: PeerAddr, clients: usize, max_clients: usize) -> String {
+    let addr = SocketAddr::from(peer);
+    format!(
+        "ACCEPT host={} port={} n={}/{}",
+        addr.ip(),
+        addr.port(),
+        clients,
+        max_clients
+    )
+}
+
+fn format_kv_close(peer: PeerAddr, duration: Duration, bytes: u64, reason: CloseReason) -> String {
+    let addr = SocketAddr::from(peer);
+    format!(
+        "CLOSE host={} port={} time={:.3} bytes={} reason={}",
+        addr.ip(),
+        addr.port(),
+        duration.as_secs_f64(),
+        bytes,
+        reason
+    )
+}
+
+fn format_kv_stats(clients: usize, total: u64, bytes: u64, uptime: Duration) -> String {
+    format!(
+        "STATS clients={} total={} bytes={} uptime={}",
+        clients,
+        total,
+        bytes,
+        uptime.as_secs()
+    )
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "tarssh", about = "A SSH tarpit server", version)]
 struct Config {
@@ -107,6 +192,9 @@ struct Config {
     /// Disable log level in logs (e.g. "info")
     #[arg(long)]
     disable_log_level: bool,
+    /// Log format (text: upstream default; kv: endlessh-style key=value lines)
+    #[arg(long = "log-format", value_enum, default_value = "text")]
+    log_format: LogFormat,
     /// Linux sandbox (Landlock + seccomp), applied after the listeners are open
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
     #[arg(long = "linux-sandbox", value_enum, default_value = "strict")]
@@ -185,7 +273,7 @@ async fn listen_socket(addr: SocketAddr) -> std::io::Result<TcpListenerStream> {
 /// sockets, use them instead of binding, so tarssh never needs privilege to
 /// listen on port 22. Returns None when not socket-activated.
 #[cfg(unix)]
-fn activated_listeners() -> Option<Vec<TcpListenerStream>> {
+fn activated_listeners(log_format: LogFormat) -> Option<Vec<TcpListenerStream>> {
     use std::os::unix::io::FromRawFd;
     let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
     let n: i32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
@@ -208,14 +296,21 @@ fn activated_listeners() -> Option<Vec<TcpListenerStream>> {
             .unwrap_or_else(|e| errx(exitcode::OSERR, format!("activated fd {}: {}", fd, e)));
         let l = tokio::net::TcpListener::from_std(std_listener)
             .unwrap_or_else(|e| errx(exitcode::OSERR, format!("activated fd {}: {}", fd, e)));
-        info!("listen, addr: {}, activated: true", addr);
+        match log_format {
+            LogFormat::Text => info!("listen, addr: {}, activated: true", addr),
+            LogFormat::Kv => debug!(
+                "LISTEN host={} port={} activated=true",
+                addr.ip(),
+                addr.port()
+            ),
+        }
         out.push(TcpListenerStream::new(l));
     }
     Some(out)
 }
 
 #[cfg(not(unix))]
-fn activated_listeners() -> Option<Vec<TcpListenerStream>> {
+fn activated_listeners(_log_format: LogFormat) -> Option<Vec<TcpListenerStream>> {
     None
 }
 
@@ -228,6 +323,7 @@ async fn main() {
     let delay = Duration::from_millis(delay_ms);
     let timeout = Duration::from_secs(opt.timeout as u64);
     let max_line_length = opt.max_line_length;
+    let log_format = opt.log_format;
     let log_level = match opt.verbose {
         0 => LevelFilter::Off,
         1 => LevelFilter::Info,
@@ -246,11 +342,18 @@ async fn main() {
         .format_level(!opt.disable_log_level)
         .init();
 
-    info!(
-        "init, pid: {}, version: {}",
-        std::process::id(),
-        env!("CARGO_PKG_VERSION")
-    );
+    match log_format {
+        LogFormat::Text => info!(
+            "init, pid: {}, version: {}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION")
+        ),
+        LogFormat::Kv => debug!(
+            "INIT pid={} version={}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
 
     let startup = Instant::now();
 
@@ -260,14 +363,19 @@ async fn main() {
         BannerMode::Random => Some(RandomBanner::from_os_seed()),
     };
 
-    let mut listeners = if let Some(l) = activated_listeners() {
+    let mut listeners = if let Some(l) = activated_listeners(log_format) {
         l.into_iter().collect::<SelectAll<_>>()
     } else {
         stream::iter(opt.listen.iter())
             .then(|addr| async move {
                 match listen_socket(*addr).await {
                     Ok(listener) => {
-                        info!("listen, addr: {}", addr);
+                        match log_format {
+                            LogFormat::Text => info!("listen, addr: {}", addr),
+                            LogFormat::Kv => {
+                                debug!("LISTEN host={} port={}", addr.ip(), addr.port())
+                            }
+                        }
                         listener
                     }
                     Err(err) => {
@@ -290,50 +398,81 @@ async fn main() {
         {
             let mut pd = PrivDrop::default();
             if let Some(path) = opt.privdrop.chroot {
-                info!("privdrop, chroot: {}", path.display());
+                if log_format == LogFormat::Text {
+                    info!("privdrop, chroot: {}", path.display());
+                }
                 pd = pd.chroot(path);
             }
 
             if let Some(user) = opt.privdrop.user {
-                info!("privdrop, user: {}", user.to_string_lossy());
+                if log_format == LogFormat::Text {
+                    info!("privdrop, user: {}", user.to_string_lossy());
+                }
                 pd = pd.user(user);
             }
 
             if let Some(group) = opt.privdrop.group {
-                info!("privdrop, group: {}", group.to_string_lossy());
+                if log_format == LogFormat::Text {
+                    info!("privdrop, group: {}", group.to_string_lossy());
+                }
                 pd = pd.group(group);
             }
 
             pd.apply()
                 .unwrap_or_else(|err| errx(exitcode::OSERR, format!("privdrop, error: {}", err)));
 
-            info!("privdrop, enabled: true");
+            match log_format {
+                LogFormat::Text => info!("privdrop, enabled: true"),
+                LogFormat::Kv => debug!("PRIVDROP enabled=true"),
+            }
         } else {
-            info!("privdrop, enabled: false");
+            match log_format {
+                LogFormat::Text => info!("privdrop, enabled: false"),
+                LogFormat::Kv => debug!("PRIVDROP enabled=false"),
+            }
         }
     }
 
     #[cfg(all(unix, not(target_os = "linux"), feature = "sandbox"))]
     {
         let sandboxed = Sandbox::new().sandbox_this_process().is_ok();
-        info!("sandbox, enabled: {}", sandboxed);
+        match log_format {
+            LogFormat::Text => info!("sandbox, enabled: {}", sandboxed),
+            LogFormat::Kv => debug!("SANDBOX enabled={}", sandboxed),
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
     match linux_sandbox::apply(opt.linux_sandbox) {
-        Ok(summary) => info!("sandbox, {}", summary),
+        Ok(summary) => match log_format {
+            LogFormat::Text => info!("sandbox, {}", summary),
+            LogFormat::Kv => debug!("SANDBOX mode={:?}", opt.linux_sandbox),
+        },
         Err(e) => errx(exitcode::OSERR, format!("sandbox, error: {}", e)),
     }
 
-    info!(
-        "start, servers: {}, max_clients: {}, delay: {}ms, timeout: {}s, banner: {}, max_line_length: {}",
-        listeners.len(),
-        opt.max_clients,
-        delay_ms,
-        timeout.as_secs(),
-        opt.banner,
-        opt.max_line_length
-    );
+    match log_format {
+        LogFormat::Text => info!(
+            "start, servers: {}, max_clients: {}, delay: {}ms, timeout: {}s, banner: {}, max_line_length: {}",
+            listeners.len(),
+            opt.max_clients,
+            delay_ms,
+            timeout.as_secs(),
+            opt.banner,
+            opt.max_line_length
+        ),
+        LogFormat::Kv => info!(
+            "{}",
+            format_kv_start(
+                listeners.len(),
+                max_clients,
+                delay_ms,
+                timeout.as_secs(),
+                opt.banner,
+                opt.max_line_length
+            )
+        ),
+    }
 
     let mut num_clients = 0;
     let mut total_clients: u64 = 0;
@@ -354,16 +493,38 @@ async fn main() {
                     "INFO" | "HUP" | "USR1" => "info",
                     _ => "shutdown",
                 };
-                info!(
-                    "{}, pid: {}, signal: {}, uptime: {:.2?}, clients: {}, total: {}, bytes: {}",
-                    action,
-                    std::process::id(),
-                    signal,
-                    startup.elapsed(),
-                    num_clients,
-                    total_clients,
-                    bytes
-                );
+                match log_format {
+                    LogFormat::Text => info!(
+                        "{}, pid: {}, signal: {}, uptime: {:.2?}, clients: {}, total: {}, bytes: {}",
+                        action,
+                        std::process::id(),
+                        signal,
+                        startup.elapsed(),
+                        num_clients,
+                        total_clients,
+                        bytes
+                    ),
+                    LogFormat::Kv => {
+                        if action != "info" {
+                            while let Some(connection) = queue.pop_front() {
+                                num_clients -= 1;
+                                info!(
+                                    "{}",
+                                    format_kv_close(
+                                        connection.peer,
+                                        connection.start.elapsed(startup),
+                                        connection.bytes,
+                                        CloseReason::Shutdown
+                                    )
+                                );
+                            }
+                        }
+                        info!(
+                            "{}",
+                            format_kv_stats(num_clients, total_clients, bytes, startup.elapsed())
+                        );
+                    }
+                }
                 if action != "info" {
                     break;
                 }
@@ -393,37 +554,44 @@ async fn main() {
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => true,
                         Err(mut e) => {
-                            if e.kind() == std::io::ErrorKind::WouldBlock {
+                            let reason = if e.kind() == std::io::ErrorKind::WouldBlock {
                                 connection.failed = connection.failed.saturating_add(1);
                                 if delay * (connection.failed as u32) < timeout {
-                                    true
+                                    None
                                 } else {
                                     e = std::io::Error::new(
                                         std::io::ErrorKind::Other,
                                         "Timed Out",
                                     );
-                                    num_clients -= 1;
-                                    info!(
+                                    Some(CloseReason::Timeout)
+                                }
+                            } else {
+                                Some(close_reason_from_io_error(&e))
+                            };
+                            if let Some(reason) = reason {
+                                num_clients -= 1;
+                                match log_format {
+                                    LogFormat::Text => info!(
                                         "disconnect, peer: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
                                         connection.peer,
                                         connection.start.elapsed(startup),
                                         connection.bytes,
                                         e,
                                         num_clients
-                                    );
-                                    false
+                                    ),
+                                    LogFormat::Kv => info!(
+                                        "{}",
+                                        format_kv_close(
+                                            connection.peer,
+                                            connection.start.elapsed(startup),
+                                            connection.bytes,
+                                            reason
+                                        )
+                                    ),
                                 }
-                            } else {
-                                num_clients -= 1;
-                                info!(
-                                    "disconnect, peer: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
-                                    connection.peer,
-                                    connection.start.elapsed(startup),
-                                    connection.bytes,
-                                    e,
-                                    num_clients
-                                );
                                 false
+                            } else {
+                                true
                             }
                         }
                     };
@@ -454,7 +622,16 @@ async fn main() {
                             failed: 0,
                             next_due: TokioInstant::now() + delay,
                         };
-                        info!("connect, peer: {}, clients: {}", connection.peer, num_clients);
+                        match log_format {
+                            LogFormat::Text => info!(
+                                "connect, peer: {}, clients: {}",
+                                connection.peer, num_clients
+                            ),
+                            LogFormat::Kv => info!(
+                                "{}",
+                                format_kv_accept(connection.peer, num_clients, max_clients)
+                            ),
+                        }
                         queue.push_back(connection);
                     }
                     Err(err) => match err.kind() {
@@ -576,5 +753,100 @@ mod tests {
         // Mutually exclusive with -d / --delay
         assert!(Config::try_parse_from(["tarssh", "-d", "5", "--delay-ms", "500"]).is_err());
         assert!(Config::try_parse_from(["tarssh", "--delay", "5", "--delay-ms", "500"]).is_err());
+    }
+
+    fn parse_kv_line(line: &str) -> (&str, std::collections::BTreeMap<&str, &str>) {
+        let mut parts = line.split(' ');
+        let event = parts.next().expect("empty kv line");
+        assert!(
+            !event.is_empty() && event.chars().all(|c| c.is_ascii_uppercase()),
+            "invalid event tag: {:?}",
+            event
+        );
+        let mut map = std::collections::BTreeMap::new();
+        for tok in parts {
+            assert!(!tok.is_empty(), "extra space in kv line: {:?}", line);
+            let (k, v) = tok
+                .split_once('=')
+                .unwrap_or_else(|| panic!("token missing '=': {:?}", tok));
+            assert!(!k.is_empty() && !v.is_empty(), "empty key/val: {:?}", tok);
+            assert!(!v.contains('='), "value contains '=': {:?}", tok);
+            assert!(
+                !v.chars().any(char::is_whitespace),
+                "value contains whitespace: {:?}",
+                tok
+            );
+            assert!(
+                !v.contains('[') && !v.contains(']'),
+                "value contains brackets: {:?}",
+                tok
+            );
+            assert!(map.insert(k, v).is_none(), "duplicate key: {:?}", k);
+        }
+        assert!(!map.is_empty(), "kv line has no pairs: {:?}", line);
+        (event, map)
+    }
+
+    #[test]
+    fn cli_log_format_defaults_and_kv() {
+        let def = Config::try_parse_from(["tarssh"]).unwrap();
+        assert_eq!(def.log_format, LogFormat::Text);
+
+        let kv = Config::try_parse_from(["tarssh", "--log-format", "kv"]).unwrap();
+        assert_eq!(kv.log_format, LogFormat::Kv);
+    }
+
+    #[test]
+    fn kv_lines_parse_into_clean_key_value_pairs() {
+        let start = format_kv_start(2, 4096, 500, 30, BannerMode::Random, 32);
+        let (ev, m) = parse_kv_line(&start);
+        assert_eq!(ev, "START");
+        assert_eq!(m["servers"], "2");
+        assert_eq!(m["max_clients"], "4096");
+        assert_eq!(m["delay_ms"], "500");
+        assert_eq!(m["timeout"], "30");
+        assert_eq!(m["banner"], "random");
+        assert_eq!(m["max_line_length"], "32");
+
+        let v4: SocketAddr = "198.51.100.219:54321".parse().unwrap();
+        let acc4 = format_kv_accept(PeerAddr::from(v4), 3, 4096);
+        let (ev, m) = parse_kv_line(&acc4);
+        assert_eq!(ev, "ACCEPT");
+        assert_eq!(m["host"], "198.51.100.219");
+        assert_eq!(m["port"], "54321");
+        assert_eq!(m["n"], "3/4096");
+
+        let v6: SocketAddr = "[2001:db8::1]:42424".parse().unwrap();
+        let acc6 = format_kv_accept(PeerAddr::from(v6), 1, 1024);
+        let (ev, m) = parse_kv_line(&acc6);
+        assert_eq!(ev, "ACCEPT");
+        assert_eq!(m["host"], "2001:db8::1");
+        assert_eq!(m["port"], "42424");
+        assert_eq!(m["n"], "1/1024");
+
+        for (reason, expected) in [
+            (CloseReason::Eof, "eof"),
+            (CloseReason::Timeout, "timeout"),
+            (CloseReason::Error, "error"),
+            (CloseReason::Shutdown, "shutdown"),
+        ] {
+            let line =
+                format_kv_close(PeerAddr::from(v6), Duration::from_millis(4125), 182, reason);
+            let (ev, m) = parse_kv_line(&line);
+            assert_eq!(ev, "CLOSE");
+            assert_eq!(m["host"], "2001:db8::1");
+            assert_eq!(m["port"], "42424");
+            assert_eq!(m["time"], "4.125");
+            assert_eq!(m["bytes"], "182");
+            assert_eq!(m["reason"], expected);
+        }
+
+        let stats = format_kv_stats(2, 10, 999, Duration::from_millis(65_432));
+        let (ev, m) = parse_kv_line(&stats);
+        assert_eq!(ev, "STATS");
+        assert_eq!(m["clients"], "2");
+        assert_eq!(m["total"], "10");
+        assert_eq!(m["bytes"], "999");
+        assert_eq!(m["uptime"], "65");
     }
 }
