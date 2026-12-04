@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -6,14 +7,15 @@ use futures::stream::{self, SelectAll, StreamExt};
 use log::LevelFilter;
 use log::{error, info, warn};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::time::sleep;
-use tokio_stream::wrappers::{IntervalStream, TcpListenerStream};
+use tokio::time::{sleep, sleep_until, Instant as TokioInstant};
+use tokio_stream::wrappers::TcpListenerStream;
 
 mod elapsed;
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 mod linux_sandbox;
 mod peer_addr;
 mod random_banner;
+#[cfg(test)]
 mod retain_unordered;
 
 use crate::elapsed::Elapsed;
@@ -21,7 +23,6 @@ use crate::peer_addr::PeerAddr;
 use crate::random_banner::{
     RandomBanner, DEFAULT_MAX_LINE_LENGTH, MAX_LINE_LENGTH, MIN_LINE_LENGTH,
 };
-use crate::retain_unordered::RetainUnordered;
 
 #[cfg(all(unix, not(target_os = "linux"), feature = "sandbox"))]
 use rusty_sandbox::Sandbox;
@@ -74,6 +75,13 @@ struct Config {
     /// Seconds between responses
     #[arg(short = 'd', long = "delay", default_value = "10")]
     delay: std::num::NonZeroU16,
+    /// Milliseconds between responses (100..=600000, conflicts with --delay)
+    #[arg(
+        long = "delay-ms",
+        value_parser = clap::value_parser!(u32).range(100..=600_000),
+        conflicts_with = "delay"
+    )]
+    delay_ms: Option<u32>,
     /// Socket write timeout
     #[arg(short = 't', long = "timeout", default_value = "30")]
     timeout: u16,
@@ -109,6 +117,15 @@ struct Config {
     privdrop: PrivDropConfig,
 }
 
+impl Config {
+    fn delay_ms(&self) -> u64 {
+        match self.delay_ms {
+            Some(ms) => u64::from(ms),
+            None => u64::from(u16::from(self.delay)) * 1000,
+        }
+    }
+}
+
 #[cfg(all(unix, feature = "drop_privs"))]
 #[derive(Debug, clap::Args)]
 struct PrivDropConfig {
@@ -125,12 +142,13 @@ struct PrivDropConfig {
 
 #[derive(Debug)]
 struct Connection {
-    sock: TcpStream, // 24b
-    peer: PeerAddr,  // 18b, down from 32b
-    start: Elapsed,  // 4b, a decisecond duration since the daemon epoch, down from 16b
-    bytes: u64,      // 8b, bytes written
-    failed: u16,     // 2b, writes failed on WOULDBLOCK
-} // 56 bytes
+    sock: TcpStream,        // 24b
+    peer: PeerAddr,         // 18b, down from 32b
+    start: Elapsed,         // 4b, a decisecond duration since the daemon epoch, down from 16b
+    bytes: u64,             // 8b, bytes written
+    failed: u16,            // 2b, writes failed on WOULDBLOCK
+    next_due: TokioInstant, // next scheduled write time
+}
 
 fn errx<M: AsRef<str>>(code: i32, message: M) -> ! {
     error!("{}", message.as_ref());
@@ -206,7 +224,8 @@ async fn main() {
     let opt = Config::parse();
 
     let max_clients = u32::from(opt.max_clients) as usize;
-    let delay = Duration::from_secs(u16::from(opt.delay) as u64);
+    let delay_ms = opt.delay_ms();
+    let delay = Duration::from_millis(delay_ms);
     let timeout = Duration::from_secs(opt.timeout as u64);
     let max_line_length = opt.max_line_length;
     let log_level = match opt.verbose {
@@ -307,32 +326,28 @@ async fn main() {
     }
 
     info!(
-        "start, servers: {}, max_clients: {}, delay: {}s, timeout: {}s, banner: {}, max_line_length: {}",
+        "start, servers: {}, max_clients: {}, delay: {}ms, timeout: {}s, banner: {}, max_line_length: {}",
         listeners.len(),
         opt.max_clients,
-        delay.as_secs(),
+        delay_ms,
         timeout.as_secs(),
         opt.banner,
         opt.max_line_length
     );
 
-    let max_tick = delay.as_secs() as usize;
-    let mut last_tick = 0;
     let mut num_clients = 0;
     let mut total_clients: u64 = 0;
     let mut bytes: u64 = 0;
     let mut line_buf = [0u8; MAX_LINE_LENGTH as usize];
 
-    let mut slots: Box<[Vec<Connection>]> = std::iter::repeat_with(Vec::new)
-        .take(max_tick)
-        .collect::<Vec<Vec<_>>>()
-        .into_boxed_slice();
-
-    let timer = IntervalStream::new(tokio::time::interval(Duration::from_secs(1)));
-    let mut ticker = stream::iter(0..max_tick).cycle().zip(timer);
+    // Because every connection shares the same fixed `delay`, a FIFO VecDeque
+    // stays sorted by `next_due` by induction: no empty slots, no busy loops,
+    // and zero idle timer wakeups when no clients are connected.
+    let mut queue: VecDeque<Connection> = VecDeque::new();
     let mut signals = signal_stream();
 
     loop {
+        let next_due = queue.front().map(|c| c.next_due);
         tokio::select! {
             Some(signal) = signals.next() => {
                 let action = match signal {
@@ -353,9 +368,15 @@ async fn main() {
                     break;
                 }
             }
-            Some((tick, _)) = ticker.next() => {
-                last_tick = tick;
-                slots[tick].retain_unordered(|connection| {
+            () = async {
+                match next_due {
+                    Some(when) => sleep_until(when).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = TokioInstant::now();
+                while queue.front().is_some_and(|c| c.next_due <= now) {
+                    let mut connection = queue.pop_front().unwrap();
                     let slice = match random_banner.as_mut() {
                         None => {
                             let pos = &BANNER[connection.bytes as usize % BANNER.len()..];
@@ -363,36 +384,54 @@ async fn main() {
                         }
                         Some(rng) => rng.next_line(&mut line_buf, max_line_length),
                     };
-                    match connection.sock.try_write(slice) {
+                    let keep = match connection.sock.try_write(slice) {
                         Ok(n) => {
                             bytes += n as u64;
                             connection.bytes += n as u64;
                             connection.failed = 0;
                             true
-                        },
-                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => { true },
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => true,
                         Err(mut e) => {
                             if e.kind() == std::io::ErrorKind::WouldBlock {
-                                connection.failed += 1;
+                                connection.failed = connection.failed.saturating_add(1);
                                 if delay * (connection.failed as u32) < timeout {
-                                    return true;
+                                    true
+                                } else {
+                                    e = std::io::Error::new(
+                                        std::io::ErrorKind::Other,
+                                        "Timed Out",
+                                    );
+                                    num_clients -= 1;
+                                    info!(
+                                        "disconnect, peer: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
+                                        connection.peer,
+                                        connection.start.elapsed(startup),
+                                        connection.bytes,
+                                        e,
+                                        num_clients
+                                    );
+                                    false
                                 }
-                                e = std::io::Error::new(std::io::ErrorKind::Other, "Timed Out");
+                            } else {
+                                num_clients -= 1;
+                                info!(
+                                    "disconnect, peer: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
+                                    connection.peer,
+                                    connection.start.elapsed(startup),
+                                    connection.bytes,
+                                    e,
+                                    num_clients
+                                );
+                                false
                             }
-                            num_clients -= 1;
-                            info!(
-                                "disconnect, peer: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
-                                connection.peer,
-                                connection.start.elapsed(startup),
-                                connection.bytes,
-                                e,
-                                num_clients
-                            );
-
-                            false
                         }
+                    };
+                    if keep {
+                        connection.next_due = now + delay;
+                        queue.push_back(connection);
                     }
-                });
+                }
             }
             Some(client) = listeners.next(), if num_clients < max_clients => {
                 match client {
@@ -413,9 +452,10 @@ async fn main() {
                             start: startup.into(),
                             bytes: 0,
                             failed: 0,
+                            next_due: TokioInstant::now() + delay,
                         };
                         info!("connect, peer: {}, clients: {}", connection.peer, num_clients);
-                        slots[last_tick].push(connection);
+                        queue.push_back(connection);
                     }
                     Err(err) => match err.kind() {
                         std::io::ErrorKind::ConnectionRefused
@@ -503,5 +543,38 @@ mod tests {
                 msg
             );
         }
+    }
+
+    #[test]
+    fn cli_delay_ms_validation_and_conflict() {
+        let def = Config::try_parse_from(["tarssh"]).unwrap();
+        assert_eq!(def.delay_ms(), 10_000);
+
+        let sec = Config::try_parse_from(["tarssh", "-d", "5"]).unwrap();
+        assert_eq!(sec.delay_ms(), 5_000);
+
+        let ms = Config::try_parse_from(["tarssh", "--delay-ms", "500"]).unwrap();
+        assert_eq!(ms.delay_ms(), 500);
+
+        let min = Config::try_parse_from(["tarssh", "--delay-ms", "100"]).unwrap();
+        assert_eq!(min.delay_ms(), 100);
+
+        let max = Config::try_parse_from(["tarssh", "--delay-ms", "600000"]).unwrap();
+        assert_eq!(max.delay_ms(), 600_000);
+
+        // Out of range rejected
+        for bad in ["0", "99", "600001"] {
+            let err = Config::try_parse_from(["tarssh", "--delay-ms", bad]).unwrap_err();
+            assert!(
+                err.to_string().contains("100..=600000"),
+                "expected range error for {}, got: {}",
+                bad,
+                err
+            );
+        }
+
+        // Mutually exclusive with -d / --delay
+        assert!(Config::try_parse_from(["tarssh", "-d", "5", "--delay-ms", "500"]).is_err());
+        assert!(Config::try_parse_from(["tarssh", "--delay", "5", "--delay-ms", "500"]).is_err());
     }
 }

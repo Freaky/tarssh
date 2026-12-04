@@ -116,6 +116,8 @@ lines instead:
   start with `SSH-`.
 * `--max-line-length <N>` (default `32`, valid `3..=255`): maximum line length
   in bytes including `\r\n`, used only with `--banner random`.
+* `--delay-ms <N>` (valid `100..=600000`, conflicts with `-d/--delay`):
+  millisecond delay between responses (default `-d 10` = `10000ms`).
 * The non-cryptographic PRNG (`SplitMix64`) is seeded once at start-up from OS
   randomness (`RandomState`) mixed with the clock and PID, before privilege
   drop and Landlock/seccomp are applied.
