@@ -102,3 +102,20 @@ used on those systems.
 
 Order at start-up: open (or receive) listeners, drop privileges if asked,
 apply the sandbox, then serve.
+
+### Random banner
+
+By default (`--banner yon`), tarssh streams the fixed "Yon Yonson" poem so
+upstream behaviour is unchanged. To avoid fingerprinting tarssh from its first
+line, pass `--banner random` to send endlessh-style random printable ASCII
+lines instead:
+
+* `--banner <yon|random>` (default `yon`): in `random` mode, each tick writes
+  one line of uniform length in `3..=max_line_length` bytes (including `\r\n`)
+  made of printable ASCII bytes (`32..=126`), regenerating any line that would
+  start with `SSH-`.
+* `--max-line-length <N>` (default `32`, valid `3..=255`): maximum line length
+  in bytes including `\r\n`, used only with `--banner random`.
+* The non-cryptographic PRNG (`SplitMix64`) is seeded once at start-up from OS
+  randomness (`RandomState`) mixed with the clock and PID, before privilege
+  drop and Landlock/seccomp are applied.

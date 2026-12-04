@@ -12,6 +12,7 @@ After=network.target
 
 [Service]
 ExecStart=/usr/local/sbin/tarssh -v --disable-log-timestamps -c 1024 -d 10 -t 30
+# Add `--banner random` (and optionally `--max-line-length 32`) for endlessh-style random lines.
 # SIGUSR1 (or SIGHUP) logs a stats line; SIGTERM logs totals and exits.
 ExecReload=/bin/kill -USR1 $MAINPID
 Restart=on-failure
