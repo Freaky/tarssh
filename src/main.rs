@@ -13,12 +13,14 @@ mod elapsed;
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 mod linux_sandbox;
 mod peer_addr;
-#[allow(dead_code)]
 mod random_banner;
 mod retain_unordered;
 
 use crate::elapsed::Elapsed;
 use crate::peer_addr::PeerAddr;
+use crate::random_banner::{
+    RandomBanner, DEFAULT_MAX_LINE_LENGTH, MAX_LINE_LENGTH, MIN_LINE_LENGTH,
+};
 use crate::retain_unordered::RetainUnordered;
 
 #[cfg(all(unix, not(target_os = "linux"), feature = "sandbox"))]
@@ -43,6 +45,23 @@ static BANNER: &[u8] = b"My name is Yon Yonson,\r\n\
     They say \"What's your name.\"\r\n\
     I say: ";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BannerMode {
+    /// Fixed Yon Yonson poem (upstream default)
+    Yon,
+    /// Endlessh-style random printable ASCII lines
+    Random,
+}
+
+impl std::fmt::Display for BannerMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BannerMode::Yon => f.write_str("yon"),
+            BannerMode::Random => f.write_str("random"),
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "tarssh", about = "A SSH tarpit server", version)]
 struct Config {
@@ -58,6 +77,16 @@ struct Config {
     /// Socket write timeout
     #[arg(short = 't', long = "timeout", default_value = "30")]
     timeout: u16,
+    /// Banner mode (yon: fixed poem; random: endlessh-style random lines)
+    #[arg(long = "banner", value_enum, default_value = "yon")]
+    banner: BannerMode,
+    /// Maximum line length in bytes including CRLF (3..=255, random mode only)
+    #[arg(
+        long = "max-line-length",
+        default_value_t = DEFAULT_MAX_LINE_LENGTH,
+        value_parser = clap::value_parser!(u8).range(i64::from(MIN_LINE_LENGTH)..=i64::from(MAX_LINE_LENGTH))
+    )]
+    max_line_length: u8,
     /// Verbose level (repeat for more verbosity)
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     verbose: u8,
@@ -179,6 +208,7 @@ async fn main() {
     let max_clients = u32::from(opt.max_clients) as usize;
     let delay = Duration::from_secs(u16::from(opt.delay) as u64);
     let timeout = Duration::from_secs(opt.timeout as u64);
+    let max_line_length = opt.max_line_length;
     let log_level = match opt.verbose {
         0 => LevelFilter::Off,
         1 => LevelFilter::Info,
@@ -204,6 +234,12 @@ async fn main() {
     );
 
     let startup = Instant::now();
+
+    // Seed before privdrop and Landlock (Landlock forbids opening files afterwards).
+    let mut random_banner = match opt.banner {
+        BannerMode::Yon => None,
+        BannerMode::Random => Some(RandomBanner::from_os_seed()),
+    };
 
     let mut listeners = if let Some(l) = activated_listeners() {
         l.into_iter().collect::<SelectAll<_>>()
@@ -271,11 +307,13 @@ async fn main() {
     }
 
     info!(
-        "start, servers: {}, max_clients: {}, delay: {}s, timeout: {}s",
+        "start, servers: {}, max_clients: {}, delay: {}s, timeout: {}s, banner: {}, max_line_length: {}",
         listeners.len(),
         opt.max_clients,
         delay.as_secs(),
-        timeout.as_secs()
+        timeout.as_secs(),
+        opt.banner,
+        opt.max_line_length
     );
 
     let max_tick = delay.as_secs() as usize;
@@ -283,6 +321,7 @@ async fn main() {
     let mut num_clients = 0;
     let mut total_clients: u64 = 0;
     let mut bytes: u64 = 0;
+    let mut line_buf = [0u8; MAX_LINE_LENGTH as usize];
 
     let mut slots: Box<[Vec<Connection>]> = std::iter::repeat_with(Vec::new)
         .take(max_tick)
@@ -317,8 +356,13 @@ async fn main() {
             Some((tick, _)) = ticker.next() => {
                 last_tick = tick;
                 slots[tick].retain_unordered(|connection| {
-                    let pos = &BANNER[connection.bytes as usize % BANNER.len()..];
-                    let slice = &pos[..=pos.iter().position(|b| *b == b'\n').unwrap_or(pos.len() - 1)];
+                    let slice = match random_banner.as_mut() {
+                        None => {
+                            let pos = &BANNER[connection.bytes as usize % BANNER.len()..];
+                            &pos[..=pos.iter().position(|b| *b == b'\n').unwrap_or(pos.len() - 1)]
+                        }
+                        Some(rng) => rng.next_line(&mut line_buf, max_line_length),
+                    };
                     match connection.sock.try_write(slice) {
                         Ok(n) => {
                             bytes += n as u64;
@@ -421,5 +465,43 @@ fn signal_stream() -> impl futures::Stream<Item = &'static str> + 'static {
             unix_signal_stream(SignalKind::terminate(), "TERM").boxed(),
             unix_signal_stream(SignalKind::interrupt(), "INT").boxed(),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_banner_defaults_and_options() {
+        let def = Config::try_parse_from(["tarssh"]).unwrap();
+        assert_eq!(def.banner, BannerMode::Yon);
+        assert_eq!(def.max_line_length, 32);
+
+        let min =
+            Config::try_parse_from(["tarssh", "--banner", "random", "--max-line-length", "3"])
+                .unwrap();
+        assert_eq!(min.banner, BannerMode::Random);
+        assert_eq!(min.max_line_length, 3);
+
+        let max =
+            Config::try_parse_from(["tarssh", "--banner", "random", "--max-line-length", "255"])
+                .unwrap();
+        assert_eq!(max.banner, BannerMode::Random);
+        assert_eq!(max.max_line_length, 255);
+    }
+
+    #[test]
+    fn cli_rejects_out_of_range_max_line_length() {
+        for bad in ["0", "2", "256", "999"] {
+            let err = Config::try_parse_from(["tarssh", "--max-line-length", bad]).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("3..=255"),
+                "expected range error for {}, got: {}",
+                bad,
+                msg
+            );
+        }
     }
 }
