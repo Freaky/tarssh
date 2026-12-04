@@ -13,6 +13,8 @@ mod elapsed;
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 mod linux_sandbox;
 mod peer_addr;
+#[allow(dead_code)]
+mod random_banner;
 mod retain_unordered;
 
 use crate::elapsed::Elapsed;
