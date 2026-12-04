@@ -126,6 +126,56 @@ impl RandomBanner {
     }
 }
 
+/// Perform one random-banner write step for a connection.
+///
+/// If a previous tick only partially wrote a line, the unsent remainder in
+/// `pending` is sent before generating a new line. That guarantees a client
+/// never receives two partial lines spliced into an `"SSH-"` prefix (for
+/// example `"S"` from `"S\r\n"` followed by `"SH-..."`).
+pub fn write_step<W>(
+    rng: &mut RandomBanner,
+    pending: &mut Option<Box<[u8]>>,
+    line_buf: &mut [u8; MAX_LINE_LENGTH as usize],
+    max_line_length: u8,
+    mut write: W,
+) -> std::io::Result<usize>
+where
+    W: FnMut(&[u8]) -> std::io::Result<usize>,
+{
+    write_step_with(
+        pending,
+        || rng.next_line(line_buf, max_line_length),
+        |b| write(b),
+    )
+}
+
+fn write_step_with<'a, G, W>(
+    pending: &mut Option<Box<[u8]>>,
+    next_line: G,
+    mut write: W,
+) -> std::io::Result<usize>
+where
+    G: FnOnce() -> &'a [u8],
+    W: FnMut(&[u8]) -> std::io::Result<usize>,
+{
+    if let Some(rem) = pending.as_deref() {
+        let n = write(rem)?;
+        if n >= rem.len() {
+            *pending = None;
+        } else if n > 0 {
+            *pending = Some(rem[n..].into());
+        }
+        Ok(n)
+    } else {
+        let line = next_line();
+        let n = write(line)?;
+        if n > 0 && n < line.len() {
+            *pending = Some(line[n..].into());
+        }
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +301,171 @@ mod tests {
         for _ in 0..100 {
             let line = rng.next_line(&mut buf, DEFAULT_MAX_LINE_LENGTH);
             assert_valid_line(line, DEFAULT_MAX_LINE_LENGTH);
+        }
+    }
+
+    #[test]
+    fn partial_writes_flush_remainder_before_next_line() {
+        let seed = 0x1234_5678_9abc_def0;
+        let max_len = 32;
+        let mut rng = RandomBanner::from_seed(seed);
+        let mut expected_rng = RandomBanner::from_seed(seed);
+        let mut buf = [0u8; MAX_LINE_LENGTH as usize];
+        let mut pending: Option<Box<[u8]>> = None;
+        let mut received = Vec::new();
+        let mut lines_completed = 0usize;
+        let chunk_caps = [1usize, 2, 3, 5, 1, 7, 4, 13];
+        let mut step = 0usize;
+
+        while lines_completed < 40 {
+            let cap = chunk_caps[step % chunk_caps.len()];
+            step += 1;
+            let n = write_step(&mut rng, &mut pending, &mut buf, max_len, |slice| {
+                let take = slice.len().min(cap);
+                received.extend_from_slice(&slice[..take]);
+                Ok(take)
+            })
+            .unwrap();
+            assert!(n > 0);
+            if pending.is_none() {
+                lines_completed += 1;
+            }
+        }
+
+        let mut expected = Vec::new();
+        for _ in 0..lines_completed {
+            expected.extend_from_slice(expected_rng.next_line(&mut buf, max_len));
+        }
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn partial_write_preserves_remainder_across_errors_and_avoids_ssh_splice() {
+        // Without remainder carry, writing "S" (1 byte of "S\r\n") and dropping "\r\n"
+        // before sending "SH-2.0\r\n" would splice into a line starting with "SSH-".
+        let mut pending: Option<Box<[u8]>> = None;
+        let mut received = Vec::new();
+
+        // Tick 1: partial write of 1 byte ("S") from "S\r\n".
+        let n = write_step_with(
+            &mut pending,
+            || b"S\r\n",
+            |slice| {
+                assert_eq!(slice, b"S\r\n");
+                received.extend_from_slice(&slice[..1]);
+                Ok(1)
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(pending.as_deref(), Some(&b"\r\n"[..]));
+
+        // Tick 2: transient WouldBlock must keep the remainder intact and NOT generate a new line.
+        let err = write_step_with(
+            &mut pending,
+            || panic!("must not generate next line while remainder is pending"),
+            |slice| {
+                assert_eq!(slice, b"\r\n");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "would block",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(pending.as_deref(), Some(&b"\r\n"[..]));
+
+        // Tick 3: partial write of 1 byte ("\r") of the remainder.
+        let n = write_step_with(
+            &mut pending,
+            || panic!("must not generate next line while remainder is pending"),
+            |slice| {
+                assert_eq!(slice, b"\r\n");
+                received.extend_from_slice(&slice[..1]);
+                Ok(1)
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(pending.as_deref(), Some(&b"\n"[..]));
+
+        // Tick 4: finish "\n", clearing pending.
+        let n = write_step_with(
+            &mut pending,
+            || panic!("must not generate next line while remainder is pending"),
+            |slice| {
+                assert_eq!(slice, b"\n");
+                received.extend_from_slice(slice);
+                Ok(slice.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        assert!(pending.is_none());
+
+        // Tick 5: now "SH-2.0\r\n" is sent on a fresh line.
+        let n = write_step_with(
+            &mut pending,
+            || b"SH-2.0\r\n",
+            |slice| {
+                assert_eq!(slice, b"SH-2.0\r\n");
+                received.extend_from_slice(slice);
+                Ok(slice.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 8);
+        assert!(pending.is_none());
+        assert_eq!(received, b"S\r\nSH-2.0\r\n");
+        for line in received.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            assert!(!line.starts_with(b"SSH-"));
+        }
+    }
+
+    quickcheck! {
+        fn partial_writes_never_violate_line_invariants(
+            seed: u64,
+            raw_max: u8,
+            caps: Vec<u8>
+        ) -> bool {
+            let max_len = MIN_LINE_LENGTH + (raw_max % (MAX_LINE_LENGTH - MIN_LINE_LENGTH + 1));
+            let mut rng = RandomBanner::from_seed(seed);
+            let mut buf = [0u8; MAX_LINE_LENGTH as usize];
+            let mut pending: Option<Box<[u8]>> = None;
+            let mut received = Vec::new();
+            let steps = caps.len().clamp(16, 128);
+            for i in 0..steps {
+                let cap = usize::from(caps.get(i).copied().unwrap_or(1) % 16) + 1;
+                let _ = write_step(&mut rng, &mut pending, &mut buf, max_len, |slice| {
+                    let take = slice.len().min(cap);
+                    received.extend_from_slice(&slice[..take]);
+                    Ok(take)
+                });
+            }
+            // Flush any trailing partial line so we can validate complete CRLF lines.
+            while pending.is_some() {
+                let _ = write_step(&mut rng, &mut pending, &mut buf, max_len, |slice| {
+                    received.extend_from_slice(slice);
+                    Ok(slice.len())
+                });
+            }
+            if !received.ends_with(b"\r\n") {
+                return false;
+            }
+            for raw_line in received.split_inclusive(|&b| b == b'\n') {
+                if raw_line.len() < usize::from(MIN_LINE_LENGTH)
+                    || raw_line.len() > usize::from(max_len)
+                    || !raw_line.ends_with(b"\r\n")
+                    || raw_line.starts_with(b"SSH-")
+                    || !raw_line[..raw_line.len() - 2]
+                        .iter()
+                        .all(|&b| (ASCII_FIRST..=ASCII_LAST).contains(&b))
+                {
+                    return false;
+                }
+            }
+            true
         }
     }
 }

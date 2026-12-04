@@ -113,7 +113,8 @@ lines instead:
 * `--banner <yon|random>` (default `yon`): in `random` mode, each tick writes
   one line of uniform length in `3..=max_line_length` bytes (including `\r\n`)
   made of printable ASCII bytes (`32..=126`), regenerating any line that would
-  start with `SSH-`.
+  start with `SSH-`. Any unsent remainder from a partial write is carried per
+  connection and flushed before generating the next line.
 * `--max-line-length <N>` (default `32`, valid `3..=255`): maximum line length
   in bytes including `\r\n`, used only with `--banner random`.
 * `--delay-ms <N>` (valid `100..=600000`, conflicts with `-d/--delay`):

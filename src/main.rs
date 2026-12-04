@@ -230,12 +230,13 @@ struct PrivDropConfig {
 
 #[derive(Debug)]
 struct Connection {
-    sock: TcpStream,        // 24b
-    peer: PeerAddr,         // 18b, down from 32b
-    start: Elapsed,         // 4b, a decisecond duration since the daemon epoch, down from 16b
-    bytes: u64,             // 8b, bytes written
-    failed: u16,            // 2b, writes failed on WOULDBLOCK
-    next_due: TokioInstant, // next scheduled write time
+    sock: TcpStream,            // 24b
+    peer: PeerAddr,             // 18b, down from 32b
+    start: Elapsed,             // 4b, a decisecond duration since the daemon epoch, down from 16b
+    bytes: u64,                 // 8b, bytes written
+    failed: u16,                // 2b, writes failed on WOULDBLOCK
+    next_due: TokioInstant,     // next scheduled write time
+    pending: Option<Box<[u8]>>, // unsent remainder of a partial random-banner write
 }
 
 fn errx<M: AsRef<str>>(code: i32, message: M) -> ! {
@@ -538,14 +539,27 @@ async fn main() {
                 let now = TokioInstant::now();
                 while queue.front().is_some_and(|c| c.next_due <= now) {
                     let mut connection = queue.pop_front().unwrap();
-                    let slice = match random_banner.as_mut() {
+                    let write_res = match random_banner.as_mut() {
                         None => {
                             let pos = &BANNER[connection.bytes as usize % BANNER.len()..];
-                            &pos[..=pos.iter().position(|b| *b == b'\n').unwrap_or(pos.len() - 1)]
+                            let slice = &pos[..=pos
+                                .iter()
+                                .position(|b| *b == b'\n')
+                                .unwrap_or(pos.len() - 1)];
+                            connection.sock.try_write(slice)
                         }
-                        Some(rng) => rng.next_line(&mut line_buf, max_line_length),
+                        Some(rng) => {
+                            let sock = &connection.sock;
+                            random_banner::write_step(
+                                rng,
+                                &mut connection.pending,
+                                &mut line_buf,
+                                max_line_length,
+                                |slice| sock.try_write(slice),
+                            )
+                        }
                     };
-                    let keep = match connection.sock.try_write(slice) {
+                    let keep = match write_res {
                         Ok(n) => {
                             bytes += n as u64;
                             connection.bytes += n as u64;
@@ -621,6 +635,7 @@ async fn main() {
                             bytes: 0,
                             failed: 0,
                             next_due: TokioInstant::now() + delay,
+                            pending: None,
                         };
                         match log_format {
                             LogFormat::Text => info!(
