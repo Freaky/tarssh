@@ -115,23 +115,56 @@ fn format_kv_start(
     )
 }
 
-fn format_kv_accept(peer: PeerAddr, clients: usize, max_clients: usize) -> String {
-    let addr = SocketAddr::from(peer);
+fn format_text_connect(peer: PeerAddr, local: PeerAddr, clients: usize) -> String {
     format!(
-        "ACCEPT host={} port={} n={}/{}",
+        "connect, peer: {}, local: {}, clients: {}",
+        peer, local, clients
+    )
+}
+
+fn format_text_disconnect(
+    peer: PeerAddr,
+    local: PeerAddr,
+    duration: Duration,
+    bytes: u64,
+    error: &std::io::Error,
+    clients: usize,
+) -> String {
+    format!(
+        "disconnect, peer: {}, local: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
+        peer, local, duration, bytes, error, clients
+    )
+}
+
+fn format_kv_accept(peer: PeerAddr, local: PeerAddr, clients: usize, max_clients: usize) -> String {
+    let addr = SocketAddr::from(peer);
+    let laddr = SocketAddr::from(local);
+    format!(
+        "ACCEPT host={} port={} laddr={} lport={} n={}/{}",
         addr.ip(),
         addr.port(),
+        laddr.ip(),
+        laddr.port(),
         clients,
         max_clients
     )
 }
 
-fn format_kv_close(peer: PeerAddr, duration: Duration, bytes: u64, reason: CloseReason) -> String {
+fn format_kv_close(
+    peer: PeerAddr,
+    local: PeerAddr,
+    duration: Duration,
+    bytes: u64,
+    reason: CloseReason,
+) -> String {
     let addr = SocketAddr::from(peer);
+    let laddr = SocketAddr::from(local);
     format!(
-        "CLOSE host={} port={} time={:.3} bytes={} reason={}",
+        "CLOSE host={} port={} laddr={} lport={} time={:.3} bytes={} reason={}",
         addr.ip(),
         addr.port(),
+        laddr.ip(),
+        laddr.port(),
         duration.as_secs_f64(),
         bytes,
         reason
@@ -232,6 +265,7 @@ struct PrivDropConfig {
 struct Connection {
     sock: TcpStream,            // 24b
     peer: PeerAddr,             // 18b, down from 32b
+    local: PeerAddr,            // 18b, listener/socket local addr
     start: Elapsed,             // 4b, a decisecond duration since the daemon epoch, down from 16b
     bytes: u64,                 // 8b, bytes written
     failed: u16,                // 2b, writes failed on WOULDBLOCK
@@ -513,6 +547,7 @@ async fn main() {
                                     "{}",
                                     format_kv_close(
                                         connection.peer,
+                                        connection.local,
                                         connection.start.elapsed(startup),
                                         connection.bytes,
                                         CloseReason::Shutdown
@@ -586,17 +621,21 @@ async fn main() {
                                 num_clients -= 1;
                                 match log_format {
                                     LogFormat::Text => info!(
-                                        "disconnect, peer: {}, duration: {:.2?}, bytes: {}, error: \"{}\", clients: {}",
-                                        connection.peer,
-                                        connection.start.elapsed(startup),
-                                        connection.bytes,
-                                        e,
-                                        num_clients
+                                        "{}",
+                                        format_text_disconnect(
+                                            connection.peer,
+                                            connection.local,
+                                            connection.start.elapsed(startup),
+                                            connection.bytes,
+                                            &e,
+                                            num_clients
+                                        )
                                     ),
                                     LogFormat::Kv => info!(
                                         "{}",
                                         format_kv_close(
                                             connection.peer,
+                                            connection.local,
                                             connection.start.elapsed(startup),
                                             connection.bytes,
                                             reason
@@ -625,12 +664,20 @@ async fn main() {
                                 continue;
                             }
                         };
+                        let local = match sock.local_addr() {
+                            Ok(local) => local,
+                            Err(e) => {
+                                warn!("reject, peer: {}, local: unknown, error: {:?}", peer, e);
+                                continue;
+                            }
+                        };
                         num_clients += 1;
                         total_clients += 1;
 
                         let connection = Connection {
                             sock,
                             peer: peer.into(),
+                            local: local.into(),
                             start: startup.into(),
                             bytes: 0,
                             failed: 0,
@@ -639,12 +686,17 @@ async fn main() {
                         };
                         match log_format {
                             LogFormat::Text => info!(
-                                "connect, peer: {}, clients: {}",
-                                connection.peer, num_clients
+                                "{}",
+                                format_text_connect(connection.peer, connection.local, num_clients)
                             ),
                             LogFormat::Kv => info!(
                                 "{}",
-                                format_kv_accept(connection.peer, num_clients, max_clients)
+                                format_kv_accept(
+                                    connection.peer,
+                                    connection.local,
+                                    num_clients,
+                                    max_clients
+                                )
                             ),
                         }
                         queue.push_back(connection);
@@ -824,19 +876,27 @@ mod tests {
         assert_eq!(m["max_line_length"], "32");
 
         let v4: SocketAddr = "198.51.100.219:54321".parse().unwrap();
-        let acc4 = format_kv_accept(PeerAddr::from(v4), 3, 4096);
+        let local_v4: SocketAddr = "198.51.100.220:2222".parse().unwrap();
+        let acc4 = format_kv_accept(PeerAddr::from(v4), PeerAddr::from(local_v4), 3, 4096);
         let (ev, m) = parse_kv_line(&acc4);
         assert_eq!(ev, "ACCEPT");
         assert_eq!(m["host"], "198.51.100.219");
         assert_eq!(m["port"], "54321");
+        assert_eq!(m["laddr"], "198.51.100.220");
+        assert_eq!(m["lport"], "2222");
+        assert!(!m.contains_key("local"));
         assert_eq!(m["n"], "3/4096");
 
         let v6: SocketAddr = "[2001:db8::1]:42424".parse().unwrap();
-        let acc6 = format_kv_accept(PeerAddr::from(v6), 1, 1024);
+        let local_v6: SocketAddr = "[::1]:2301".parse().unwrap();
+        let acc6 = format_kv_accept(PeerAddr::from(v6), PeerAddr::from(local_v6), 1, 1024);
         let (ev, m) = parse_kv_line(&acc6);
         assert_eq!(ev, "ACCEPT");
         assert_eq!(m["host"], "2001:db8::1");
         assert_eq!(m["port"], "42424");
+        assert_eq!(m["laddr"], "::1");
+        assert_eq!(m["lport"], "2301");
+        assert!(!m.contains_key("local"));
         assert_eq!(m["n"], "1/1024");
 
         for (reason, expected) in [
@@ -845,16 +905,41 @@ mod tests {
             (CloseReason::Error, "error"),
             (CloseReason::Shutdown, "shutdown"),
         ] {
-            let line =
-                format_kv_close(PeerAddr::from(v6), Duration::from_millis(4125), 182, reason);
+            let line = format_kv_close(
+                PeerAddr::from(v6),
+                PeerAddr::from(local_v6),
+                Duration::from_millis(4125),
+                182,
+                reason,
+            );
             let (ev, m) = parse_kv_line(&line);
             assert_eq!(ev, "CLOSE");
             assert_eq!(m["host"], "2001:db8::1");
             assert_eq!(m["port"], "42424");
+            assert_eq!(m["laddr"], "::1");
+            assert_eq!(m["lport"], "2301");
+            assert!(!m.contains_key("local"));
             assert_eq!(m["time"], "4.125");
             assert_eq!(m["bytes"], "182");
             assert_eq!(m["reason"], expected);
         }
+
+        let close4 = format_kv_close(
+            PeerAddr::from(v4),
+            PeerAddr::from(local_v4),
+            Duration::from_millis(1500),
+            64,
+            CloseReason::Eof,
+        );
+        let (ev, m) = parse_kv_line(&close4);
+        assert_eq!(ev, "CLOSE");
+        assert_eq!(m["host"], "198.51.100.219");
+        assert_eq!(m["port"], "54321");
+        assert_eq!(m["laddr"], "198.51.100.220");
+        assert_eq!(m["lport"], "2222");
+        assert_eq!(m["time"], "1.500");
+        assert_eq!(m["bytes"], "64");
+        assert_eq!(m["reason"], "eof");
 
         let stats = format_kv_stats(2, 10, 999, Duration::from_millis(65_432));
         let (ev, m) = parse_kv_line(&stats);
@@ -863,5 +948,56 @@ mod tests {
         assert_eq!(m["total"], "10");
         assert_eq!(m["bytes"], "999");
         assert_eq!(m["uptime"], "65");
+    }
+
+    #[test]
+    fn text_lines_include_local_addr_v4_and_v6() {
+        let v4: SocketAddr = "198.51.100.219:54321".parse().unwrap();
+        let local_v4: SocketAddr = "198.51.100.220:2222".parse().unwrap();
+        let err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe");
+
+        let conn4 = format_text_connect(PeerAddr::from(v4), PeerAddr::from(local_v4), 1);
+        assert_eq!(
+            conn4,
+            "connect, peer: 198.51.100.219:54321, local: 198.51.100.220:2222, clients: 1"
+        );
+        let disc4 = format_text_disconnect(
+            PeerAddr::from(v4),
+            PeerAddr::from(local_v4),
+            Duration::from_secs(2),
+            32,
+            &err,
+            0,
+        );
+        assert!(
+            disc4.starts_with(
+                "disconnect, peer: 198.51.100.219:54321, local: 198.51.100.220:2222, duration: "
+            ),
+            "unexpected disconnect text: {}",
+            disc4
+        );
+
+        let v6: SocketAddr = "[2001:db8::1]:42424".parse().unwrap();
+        let local_v6: SocketAddr = "[::1]:2301".parse().unwrap();
+        let conn6 = format_text_connect(PeerAddr::from(v6), PeerAddr::from(local_v6), 2);
+        assert_eq!(
+            conn6,
+            "connect, peer: [2001:db8::1]:42424, local: [::1]:2301, clients: 2"
+        );
+        let disc6 = format_text_disconnect(
+            PeerAddr::from(v6),
+            PeerAddr::from(local_v6),
+            Duration::from_secs(3),
+            64,
+            &err,
+            1,
+        );
+        assert!(
+            disc6.starts_with(
+                "disconnect, peer: [2001:db8::1]:42424, local: [::1]:2301, duration: "
+            ),
+            "unexpected disconnect text: {}",
+            disc6
+        );
     }
 }

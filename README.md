@@ -121,7 +121,11 @@ lines instead:
   millisecond delay between responses (default `-d 10` = `10000ms`).
 * `--log-format <text|kv>` (default `text`): `kv` emits one endlessh-style
   `key=value` line per event (`START`, `ACCEPT`, `CLOSE`, `STATS`) with no
-  spaces or `=` in values and IPv6 addresses printed without brackets.
+  spaces or `=` in values and IPv6 addresses printed without brackets. Both
+  formats record the accepted socket's local address on connect/disconnect
+  (`local: <addr:port>` in `text`, with standard brackets for IPv6 such as
+  `[::1]:2301`; `laddr=<ip> lport=<p>` in `kv`, keeping `host=`/`port=` for
+  the peer).
 * The non-cryptographic PRNG (`SplitMix64`) is seeded once at start-up from OS
   randomness (`RandomState`) mixed with the clock and PID, before privilege
   drop and Landlock/seccomp are applied.
