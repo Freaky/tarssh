@@ -1,6 +1,6 @@
 [package]
 name = "tarssh"
-version = "0.7.2-vh.1"
+version = "0.7.3-vh.1"
 description = "A simple SSH tarpit server"
 authors = ["Thomas Hurst <tom@hur.st>"]
 edition = "2018"
