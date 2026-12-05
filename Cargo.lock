@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "tarssh"
-version = "0.7.3-vh.1"
+version = "0.7.4-vh.1"
 dependencies = [
  "async-stream",
  "clap",
