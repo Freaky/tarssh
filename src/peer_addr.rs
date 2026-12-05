@@ -27,7 +27,7 @@ impl From<&PeerAddr> for SocketAddr {
     fn from(peer: &PeerAddr) -> Self {
         let ip = Ipv6Addr::from(peer.ip);
         let ip = ip
-            .to_ipv4()
+            .to_ipv4_mapped()
             .map(IpAddr::V4)
             .unwrap_or_else(|| IpAddr::V6(ip));
 
@@ -54,8 +54,20 @@ impl fmt::Display for PeerAddr {
 }
 
 #[cfg(test)]
-quickcheck::quickcheck! {
-    fn prop_peeraddr(addr: SocketAddr) -> bool {
-        SocketAddr::from(PeerAddr::from(addr)) == addr
+mod tests {
+    use super::*;
+
+    quickcheck::quickcheck! {
+        fn prop_peeraddr(addr: SocketAddr) -> bool {
+            SocketAddr::from(PeerAddr::from(addr)) == addr
+        }
+    }
+
+    #[test]
+    fn ipv6_loopback_and_unspecified_roundtrip() {
+        for s in ["[::1]:2301", "[::]:22", "127.0.0.1:2299", "0.0.0.1:22"] {
+            let addr: SocketAddr = s.parse().unwrap();
+            assert_eq!(SocketAddr::from(PeerAddr::from(addr)), addr);
+        }
     }
 }

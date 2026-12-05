@@ -1,0 +1,63 @@
+# Hardened unit for socket-activated tarssh on Linux. tarssh additionally
+# applies Landlock and seccomp itself (--linux-sandbox strict, the default);
+# this unit is the outer layer. Check what takes effect with:
+#   systemd-analyze security tarssh.service
+# Some namespace options are limited inside unprivileged containers; the
+# in-process sandbox does not depend on them.
+[Unit]
+Description=tarssh SSH tarpit
+Documentation=https://github.com/Freaky/tarssh
+Requires=tarssh.socket
+After=network.target
+
+[Service]
+ExecStart=/usr/local/sbin/tarssh -v --disable-log-timestamps -c 1024 -d 10 -t 30
+# Add `--banner random` (and optionally `--max-line-length 32`) for endlessh-style random lines.
+# SIGUSR1 (or SIGHUP) logs a stats line; SIGTERM logs totals and exits.
+ExecReload=/bin/kill -USR1 $MAINPID
+Restart=on-failure
+RestartSec=10s
+
+# Identity and privilege: a throwaway user, no capabilities, no escalation.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+
+# Filesystem: nothing writable, nothing private visible.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+UMask=0777
+
+# Kernel surface.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @module @raw-io @reboot @swap @cpu-emulation @obsolete
+SystemCallErrorNumber=EPERM
+PrivateUsers=yes
+
+# Resource caps: a tarpit must never become a resource-exhaustion target.
+MemoryMax=64M
+TasksMax=4
+LimitNOFILE=2048
+CPUQuota=20%
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,12 @@
 
 A FreeBSD rc script, with full `rc.conf` support.
 
+## `systemd/`
+
+Socket-activated, hardened units for Linux (vanityhost fork): `tarssh.socket`
+opens the port, `tarssh.service` runs tarssh as a dynamic user with no
+capabilities. Preferred over `tarssh.service` below.
+
 ## `tarssh.service`
 
 An example systemd service file.  The maintainer of `tarssh` is a FreeBSD user,
